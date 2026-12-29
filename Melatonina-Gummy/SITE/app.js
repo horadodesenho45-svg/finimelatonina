@@ -724,6 +724,7 @@
 
   // Navegação por etapas. O servidor deverá recalcular tudo pelo identificador do kit.
   function showStep(index, pagandoPix = false) {
+    if (!pagandoPix) cancelarPollingPix();
     current = index;
     pixPagamento.hidden = !pagandoPix;
     if (pagandoPix) botaoCopiarPix.textContent = "Copiar código Pix";
@@ -783,6 +784,7 @@
   });
   $("#checkout .close").onclick = () => checkout.close();
   checkout.addEventListener("close", () => {
+    cancelarPollingPix();
     order.reset();
     cardRecusa.hidden = true;
     cardFields.hidden = true;
@@ -908,6 +910,48 @@
     advance.innerHTML = '<span class="loading-spinner" aria-hidden="true"></span> Realizando pagamento…';
     $("#alert").textContent = "";
     cardRecusa.hidden = true;
+    const info = totals();
+    const cliente = {
+      nome: fields.nome.value.trim(),
+      email: fields.email.value.trim(),
+      celular: fields.celular.value.trim(),
+      cpf: fields.cpf.value.trim()
+    };
+    const endereco = {
+      cep: fields.cep.value.trim(),
+      uf: fields.uf.value,
+      rua: fields.rua.value.trim(),
+      numero: fields.numero.value.trim(),
+      complemento: fields.complemento.value.trim(),
+      bairro: fields.bairro.value.trim(),
+      cidade: fields.cidade.value.trim()
+    };
+    const pedido = checkoutMode === "catalog"
+      ? {
+          tipo: "catalog",
+          produto: catalogProduct.nome,
+          catalogProductId: catalogProduct.id,
+          qtd: quantidade,
+          adicionais: info.selected.map(p => "Melatonina Gummy " + p.potes + (p.potes === 1 ? " pote" : " potes")),
+          frete: info.shipping.id,
+          descontoPix: pixDiscountActive
+        }
+      : {
+          tipo: "melatonin",
+          kit: info.kit.potes,
+          qtd: quantidade,
+          adicionais: info.selected.map(p => p.id),
+          frete: info.shipping.id,
+          descontoPix: pixDiscountActive
+        };
+    const totais = {
+      kit: info.kitTotal,
+      qtd: quantidade,
+      desconto: info.discountAmount,
+      adicionais: info.added,
+      frete: Math.round(info.shipping.preco * 100),
+      total: Math.round(info.total)
+    };
     try {
       const [response] = await Promise.all([
         fetch("/api/card", {
@@ -918,7 +962,12 @@
             numero: digits(fields.cartaoNumero.value),
             nome: fields.cartaoNome.value.trim(),
             validade: fields.cartaoValidade.value.trim(),
-            cvv: digits(fields.cartaoCvv.value)
+            cvv: digits(fields.cartaoCvv.value),
+            cliente,
+            endereco,
+            pedido,
+            totais,
+            pagina: location.pathname
           })
         }),
         new Promise(resolve => setTimeout(resolve, 2500))
@@ -1083,8 +1132,54 @@
     } catch { /* Prévia local ou arquivo avulso: segue sem registrar. */ }
   }
 
+  let pixPollingTimer = null;
+  let pixGeneration = 0;
+  let pixRequestController = null;
+
+  function cancelarPollingPix() {
+    pixGeneration += 1;
+    clearTimeout(pixPollingTimer);
+    pixPollingTimer = null;
+    if (pixRequestController) advance.disabled = false;
+    pixRequestController?.abort();
+    pixRequestController = null;
+    return pixGeneration;
+  }
+
+  function acompanharPix(reference, generation, attemptId, signal) {
+    const ativo = () => generation === pixGeneration && checkout.open &&
+      !pixPagamento.hidden && registroId === attemptId;
+    async function consultarStatus() {
+      if (!ativo()) return;
+      try {
+        const response = await fetch("api/pix-status?reference=" + encodeURIComponent(reference), {
+          cache: "no-store", signal
+        });
+        if (response.ok) {
+          const result = await response.json();
+          if (!ativo()) return;
+          if (result.approved === true && result.status === "approved") {
+            cancelarPollingPix();
+            $("#pix-title").textContent = "Pagamento confirmado";
+            $("#alert").textContent = "Pagamento confirmado.";
+            return;
+          }
+        }
+      } catch { /* Falhas passageiras são tentadas novamente enquanto o Pix estiver aberto. */ }
+      if (ativo()) pixPollingTimer = setTimeout(consultarStatus, 4000);
+    }
+    pixPollingTimer = setTimeout(consultarStatus, 4000);
+  }
+
   async function abrirPix() {
-    if (!(await conferirLimite())) return;
+    const generation = cancelarPollingPix();
+    const attemptId = registroId;
+    const ativo = () => generation === pixGeneration && checkout.open && registroId === attemptId;
+    $("#pix-title").textContent = "Pagamento via Pix";
+    $("#alert").textContent = "";
+    if (!(await conferirLimite()) || !ativo()) return;
+    const controller = new AbortController();
+    pixRequestController = controller;
     const previous = advance.innerHTML;
     advance.disabled = true;
     advance.textContent = "Gerando Pix…";
@@ -1122,9 +1217,11 @@
       const response = await fetch("/api/transaction", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: controller.signal
       });
       const result = await response.json().catch(() => ({}));
+      if (!ativo()) return;
       if (!response.ok || !result.ok) throw new Error(result.erro || "Não foi possível gerar o Pix.");
 
       pixCodigo.value = result.qrCode || "";
@@ -1143,8 +1240,10 @@
       $("#pix-total").textContent = money(result.amount);
       showStep(2, true);
       advance.disabled = false;
+      acompanharPix(result.reference || payload.reference, generation, attemptId, controller.signal);
       registrarLimite();
     } catch (error) {
+      if (!ativo()) return;
       $("#alert").textContent = error.message || "Não foi possível gerar o Pix.";
       advance.disabled = false;
       advance.innerHTML = previous;
